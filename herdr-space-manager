@@ -1,0 +1,1767 @@
+#!/usr/bin/env python3
+# herdr-space-manager — list Herdr spaces and tabs you've closed, and reopen them.
+# Copyright (C) 2026 aziddy
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU Lesser General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or (at your
+# option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+# License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""List Herdr spaces and tabs that were closed, and optionally reopen one.
+
+This is for Herdr.app and herdr-core (`hc`), not the older `herdr` TUI.
+
+Herdr keeps no history of closed spaces, and closing one ends its programs, so
+nothing about them can be looked up afterwards. A check (`sync_once`) therefore
+notes what is open on every machine, and compares it with the previous check:
+whatever has gone from a layout that could be read is appended to closed.jsonl.
+`record install` runs a check every few seconds in the background; every other
+command runs one too.
+
+Each machine's core keeps its spaces, tabs and splits in a document named
+`herdr-app`. Reopening starts new shells, puts the saved tree back into that
+document with their addresses, then types each agent's resume command into its
+shell. The document format is not a published API: see `check_layout`.
+"""
+import argparse, base64, copy, fcntl, json, locale, os, plistlib, re, secrets, shlex, shutil, signal
+import socket, subprocess, sys, tempfile, time, unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime
+from xml.parsers.expat import ExpatError
+try:
+    import curses  # importing is side-effect free; nothing touches the tty
+except ImportError:  # until initscr, so --help stays unaffected
+    curses = None
+
+HOME = os.path.expanduser("~")
+SOCKET = os.environ.get("HC_TERMINAL_SOCKET") or os.path.join(
+    HOME, ".local/state/herdr-core/default/default.sock")
+APP_HOME = os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config/herdr-app")
+STATE = os.path.join(HOME, ".local/state/herdr-space-manager")
+OPEN = os.path.join(STATE, "open.json")
+CLOSED = os.path.join(STATE, "closed.jsonl")
+HEARTBEAT = os.path.join(STATE, "heartbeat.json")
+BACKUPS = os.path.join(STATE, "layout-backups")
+LOG = os.path.join(STATE, "recorder.log")
+LABEL = "com.aziddy.herdr-space-manager.recorder"
+PLIST = os.path.join(HOME, "Library/LaunchAgents", LABEL + ".plist")
+SCRIPT = os.path.join(HOME, "Library/Application Support/herdr-space-manager/recorder.py")
+LAYOUT = "herdr-app"
+VERSION = 1
+KEEP_CLOSED, KEEP_BACKUPS = 1000, 20
+INTERVAL = 180     # seconds between background checks
+APPROXIMATE = INTERVAL + 60  # a close noticed this long after the last check gets a "~"
+OVERDUE = 2 * INTERVAL + 30  # seconds without a check before the recorder counts as stopped
+RETRY_SESSION = 60  # seconds before asking again about a missing or guessed session
+SETTLE = 3         # seconds an agent must keep running to count as resumed
+AGENTS = {"codex": "codex", "claude-code": "claude"}  # reported app: its program
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+def as_text(value):
+    return value if isinstance(value, str) else ""
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+# --- Core -----------------------------------------------------------------
+
+class CoreError(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+class Core:
+    """JSON-RPC, one message per line, over the core's own socket.
+
+    The socket, not `hc`: any `hc` command starts a stopped core, and a
+    background check must never do that.
+    """
+    def __init__(self, timeout=15):
+        try:
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(timeout)
+            self.sock.connect(SOCKET)
+        except OSError:
+            self.sock.close()
+            raise CoreError("not_running", "Herdr Core is not running. Open Herdr first.")
+        self.file, self.n = self.sock.makefile("rwb"), 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for part in (self.file, self.sock):
+            try:
+                part.close()
+            except OSError:
+                pass
+
+    def call(self, method, **params):
+        self.n += 1
+        request = {"jsonrpc": "2.0", "id": self.n, "method": method,
+                   "params": {k: v for k, v in params.items() if v is not None}}
+        try:
+            self.file.write(json.dumps(request).encode() + b"\n")
+            self.file.flush()
+            while True:
+                line = self.file.readline()
+                if not line:
+                    raise CoreError("disconnected", "Herdr Core closed the connection.")
+                reply = as_dict(json.loads(line))
+                if reply.get("id") == self.n:
+                    break
+        except (OSError, ValueError) as e:
+            raise CoreError("disconnected", f"Lost Herdr Core during {method} ({e.__class__.__name__}).")
+        if "error" in reply:
+            error = as_dict(reply["error"])
+            raise CoreError(as_text(as_dict(error.get("data")).get("kind")) or "error",
+                            as_text(error.get("message")) or "unknown error")
+        return as_dict(reply.get("result"))
+
+def qualified(machine, name):
+    """The address or ID this Mac uses for something on a machine (None: here)."""
+    return f"{machine}/{name}" if machine else name
+
+def read_layout(core, machine):
+    reply = core.call("doc.get", name=LAYOUT, on=machine)
+    value = reply.get("value")
+    return ({"spaces": []} if value is None else value), reply.get("version", 0)
+
+
+# --- Layout trees ---------------------------------------------------------
+
+def children(node):
+    return as_list(as_dict(node).get("children"))
+
+def nodes(node):
+    yield node
+    for child in children(node):
+        yield from nodes(child)
+
+def panes(tab):
+    """The leaves of a tab, in reading order."""
+    return [n for n in nodes(as_dict(tab.get("root"))) if "content" in n]
+
+def terminal_of(pane):
+    return as_text(as_dict(pane.get("content")).get("terminal"))
+
+def terminals(tabs):
+    return [terminal_of(p) for tab in tabs for p in panes(tab) if terminal_of(p)]
+
+def check_layout(doc):
+    """Raise ValueError unless the document has exactly the shape we know.
+
+    An unfamiliar shape means Herdr changed its format. Reading then skips the
+    machine and writing refuses, rather than guessing at somebody's layout.
+    """
+    seen = set()
+
+    def visit(node, root=False):
+        if not isinstance(node, dict) or not as_text(node.get("id")):
+            raise ValueError("a pane has no ID")
+        if node["id"] in seen:
+            raise ValueError("an ID appears twice")
+        seen.add(node["id"])
+        if "content" in node:
+            if root or not isinstance(node["content"], dict) or children(node):
+                raise ValueError("a pane has unfamiliar content")
+        elif node.get("type") not in ("row", "column") or not isinstance(node.get("children"), list):
+            raise ValueError("a split has an unfamiliar type")
+        elif not root and not node["children"]:
+            raise ValueError("a split is empty")
+        for child in children(node):
+            visit(child)
+
+    if not isinstance(doc, dict) or not isinstance(doc.get("spaces"), list):
+        raise ValueError("no list of spaces")
+    for space in doc["spaces"]:
+        if (not isinstance(space, dict) or not as_text(space.get("id"))
+                or not isinstance(space.get("tabs"), list)):
+            raise ValueError("a space has no ID or tabs")
+        if space["id"] in seen:
+            raise ValueError("an ID appears twice")
+        seen.add(space["id"])
+        for tab in space["tabs"]:
+            if (not isinstance(tab, dict) or not isinstance(tab.get("root"), dict)
+                    or tab.get("id") != tab["root"].get("id")):
+                raise ValueError("a tab has an unfamiliar root")
+            visit(tab["root"], root=True)
+    return doc
+
+def without(tab, gone):
+    """A copy of a tab without the panes of some terminals, or None if none are left."""
+    def prune(node, root=False):
+        if "content" in node:
+            return None if terminal_of(node) in gone else node
+        kept = [k for k in map(prune, children(node)) if k]
+        if not kept:
+            return None
+        if len(kept) == 1 and not root:  # a split of one is just that pane
+            only = dict(kept[0])
+            only.pop("size", None)
+            if "size" in node:
+                only["size"] = node["size"]
+            return only
+        return dict(node, children=kept)
+    root = prune(copy.deepcopy(as_dict(tab.get("root"))), root=True)
+    return dict(tab, root=root) if root else None
+
+
+# --- Agent sessions -------------------------------------------------------
+
+# Runs as `python3 -c` through machine.exec, here and on other machines alike,
+# so it can only use the standard library and must not assume this file exists.
+# Based on codex_session.py from herdr-gui-configs-az.
+PROBE = r'''
+import glob, json, os, re, sqlite3, subprocess, sys
+HOME = os.path.expanduser("~")
+CODEX = os.path.realpath(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"))
+CLAUDE = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+LOCKS = os.path.join(CODEX, "thread-writer-locks")
+LOCK = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.lock")
+
+def output(*args):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=8, universal_newlines=True,
+                          errors="replace").stdout
+
+def codex_owners():
+    """Every open Codex thread and the process holding its lock. A lock file
+    left behind by a dead process is not held, so it never counts."""
+    owners = {}
+    if sys.platform == "darwin":
+        pid = None
+        for field in output("/usr/sbin/lsof", "-nP", "-Fpn", "+d", LOCKS).splitlines():
+            if field[:1] == "p":
+                pid = int(field[1:])
+            match = LOCK.fullmatch(os.path.basename(field[1:])) if field[:1] == "n" else None
+            if match:
+                owners[match.group(1)] = pid
+        return owners
+    held = {}
+    for line in open("/proc/locks"):
+        f = line.split()
+        if f[1:4] == ["FLOCK", "ADVISORY", "WRITE"]:
+            major, minor, inode = f[5].split(":")
+            held[(os.makedev(int(major, 16), int(minor, 16)), int(inode))] = int(f[4])
+    for path in glob.glob(os.path.join(LOCKS, "*.lock")):
+        match = LOCK.fullmatch(os.path.basename(path))
+        try:
+            stat = os.lstat(path)
+        except OSError:
+            continue
+        if match and (stat.st_dev, stat.st_ino) in held:
+            owners[match.group(1)] = held[(stat.st_dev, stat.st_ino)]
+    return owners
+
+def threads(where, values):
+    """What Codex's own index says about some threads: {id: (source, cwd, name, updated)}."""
+    found = sorted(glob.glob(os.path.join(CODEX, "state_*.sqlite")),
+                   key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0))
+    if not found or not values:
+        return {}
+    db = sqlite3.connect("file:" + found[-1].replace("%", "%25").replace("?", "%3f") + "?mode=ro",
+                         uri=True, timeout=2)
+    try:
+        rows = db.execute("SELECT id, source, cwd, name, updated_at FROM threads WHERE archived = 0 AND "
+                          + where % ",".join("?" * len(values)), values).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        db.close()
+    return {r[0]: r[1:] for r in rows}
+
+def foreground(root, name):
+    """Core can omit the foreground program on Linux when Codex restricts
+    /proc/<pid>/cwd. Find it by the terminal's foreground group and ancestry."""
+    rows = {}
+    for line in output("ps", "-axo", "pid=,ppid=,pgid=,tpgid=,comm=").splitlines():
+        pid, parent, group, front, command = line.split(None, 4)
+        rows[int(pid)] = (int(parent), int(group), int(front), command)
+    found = []
+    for pid, (_, group, front, command) in rows.items():
+        if command != name or group != front or root not in rows or front != rows[root][2]:
+            continue
+        ancestor = pid
+        while ancestor in rows and ancestor != root:
+            ancestor = rows[ancestor][0]
+        if ancestor == root:
+            found.append(pid)
+    return found[0] if len(found) == 1 else None
+
+def shared(pid):
+    """Whether this is Codex's background service, which goes on holding the
+    lock of a conversation after the last pane showing it has closed."""
+    return "--managed-daemon" in output("ps", "-ww", "-o", "command=", "-p", str(pid)).split()
+
+def claude_sessions():
+    for path in glob.glob(os.path.join(CLAUDE, "sessions", "*.json")):
+        try:
+            data = json.load(open(path))
+            os.kill(int(data["pid"]), 0)
+            yield int(data["pid"]), data["sessionId"], data.get("cwd")
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+def pane(p, owners, claude):
+    pid, found = p["pid"], {}
+    if not pid and sys.platform.startswith("linux"):
+        pid = foreground(p["root"], p["program"])
+        if pid:
+            found["pid"] = pid
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                found["argv"] = f.read().decode(errors="replace").rstrip("\0").split("\0")
+            try:
+                found["cwd"] = os.readlink("/proc/%d/cwd" % pid)
+            except OSError:
+                pass
+    if not pid:
+        return found
+    if p["program"] == "claude":
+        if pid in claude:
+            found.update(session=claude[pid][0], sure=True)
+            found.setdefault("cwd", claude[pid][1])
+        return found
+    # Codex titles its terminal "<conversation> | <folder, maybe cut short>".
+    name, _, folder = p["title"].rpartition(" | ")
+    folder = folder.rstrip(".\u2026")
+    ids = [i for i, owner in owners.items() if owner == pid]
+    if ids:
+        known, sure = threads("id IN (%s)", ids), True
+        # A process can also hold its sub-agents' threads, or one it has left.
+        main = [i for i in ids if i in known and known[i][0] in ("cli", "vscode")]
+        titled = [i for i in main if name and known[i][2] == name]
+        choice = next((c for c in (ids, main) if len(c) == 1), None)
+        if not choice:  # what the pane was showing, else what it last worked on
+            choice, sure = titled[:1] or sorted(main, key=lambda i: known[i][3])[-1:], False
+    else:
+        # Without --no-daemon a shared process holds the lock, and only the
+        # title says which conversation this is. Names can repeat, so guess
+        # only when there is a single match.
+        known, sure = threads("name IN (%s)", [name] if name else []), False
+        choice = [i for i, (source, cwd, _, _) in known.items() if source in ("cli", "vscode")
+                  and folder and os.path.basename(cwd).startswith(folder)]
+        choice = choice if len(choice) == 1 else []
+    if choice:
+        found.update(session=choice[0], sure=sure)
+        if choice[0] in known:
+            found.setdefault("cwd", known[choice[0]][1])
+    return found
+
+request = json.load(sys.stdin)
+try:
+    owners = codex_owners()
+except (OSError, ValueError, subprocess.SubprocessError):
+    owners = {} if not os.path.isdir(LOCKS) else None
+running = list(claude_sessions())
+reply = {"panes": {}, "busy": None if owners is None else {}}
+claude = {pid: (sid, cwd) for pid, sid, cwd in running}
+for p in request["panes"]:
+    try:
+        reply["panes"][p["address"]] = pane(p, owners or {}, claude)
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+        pass
+if owners is not None:
+    everything = dict(owners, **{sid: pid for pid, sid, _ in running})
+    reply["busy"] = {s: "daemon" if shared(everything[s]) else "program"
+                     for s in request["sessions"] if s in everything}
+json.dump(reply, sys.stdout)
+'''
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+def probe(core, machine, panes=(), sessions=()):
+    """Ask one machine which session each agent has, and which sessions are in use."""
+    request = json.dumps({"panes": list(panes), "sessions": list(sessions)}).encode()
+    reply = core.call("machine.exec", on=machine, argv=["python3", "-c", PROBE], timeout=12,
+                      input=base64.b64encode(request).decode())
+    try:
+        return as_dict(json.loads(base64.b64decode(as_text(reply.get("stdout")))))
+    except ValueError:
+        raise CoreError("probe_failed", "Could not check agent sessions; is python3 installed there?")
+
+# What survives a reopen. Session selectors, prompts and anything that would
+# start new work (fork, worktree, cloud, images) are left out on purpose.
+FLAGS = {
+    "codex": {
+        "alone": {"--strict-config", "--oss", "--approve-for-me", "--yolo", "--full-auto", "--search",
+                  "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+                  "--no-alt-screen", "--no-daemon"},
+        "value": {"-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
+                  "--local-provider", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+                  "-a", "--ask-for-approval", "-C", "--cd", "--add-dir"},
+        "many": set(), "maybe": set(),
+        "drop": {"--last", "--all", "--include-non-interactive", "--worktree", "--cloud",
+                 "--env", "-i", "--image"}},
+    "claude-code": {
+        "alone": {"--allow-dangerously-skip-permissions", "--dangerously-skip-permissions",
+                  "--allow-account-switch", "--ax-screen-reader", "--bare", "--brief", "--chrome",
+                  "--no-chrome", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections",
+                  "--ide", "--restricted", "--safe-mode", "--strict-mcp-config", "--verbose"},
+        "value": {"--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file",
+                  "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot",
+                  "--autocompact", "--debug-file", "--effort", "--fallback-model", "--model", "-n",
+                  "--name", "--permission-mode", "--plugin-dir", "--plugin-url",
+                  "--remote-control-session-name-prefix", "--setting-sources", "--settings"},
+        "many": {"--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools",
+                 "--disallowed-tools", "--betas", "--mcp-config", "--tools"},
+        "maybe": {"-d", "--debug", "--prompt-suggestions", "--remote-control"},
+        "drop": {"-r", "--resume", "-c", "--continue", "--fork-session", "--session-id", "--from-pr",
+                 "-w", "--worktree", "--tmux", "--teleport", "--cloud", "--environment", "--bg",
+                 "--background", "--desktop", "--file"}},
+}
+
+def saved_flags(app, argv):
+    """Split a command line into the options to give back and the names of unknown ones.
+
+    Bare words are never kept: they are session IDs or prompts, and a prompt
+    given back would run again.
+    """
+    table, kept, unknown = FLAGS[app], [], []
+    # Typed into a live terminal later, where control characters act as keys.
+    words = [re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", as_text(w)) for w in as_list(argv)]
+    names = (AGENTS[app], AGENTS[app] + ".js", "cli.js")
+    start = next((i for i, w in enumerate(words[:2]) if os.path.basename(w) in names), 0)
+    words, i = words[start + 1:], 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word == "--":
+            break
+        if not word.startswith("-") or word == "-":
+            continue
+        name = word.split("=", 1)[0]
+        joined = "=" in word
+        if not word.startswith("--") and len(word) > 2 and word[:2] in table["value"]:
+            name, joined = word[:2], True  # -mgpt, -cKey=value
+        if joined and name in table["value"] | table["many"] | table["maybe"]:
+            kept.append(word)
+        elif name in table["alone"]:
+            kept.append(word)
+        elif name in table["value"]:
+            if i < len(words):
+                kept += [word, words[i]]
+                i += 1
+        elif name in table["many"] or name in table["maybe"]:
+            values = []
+            while i < len(words) and not words[i].startswith("-"):
+                values.append(words[i])
+                i += 1
+                if name in table["maybe"]:
+                    break
+            if values or name in table["maybe"]:
+                kept += [word] + values
+        elif name not in table["drop"]:
+            unknown.append(name)
+    return kept, unknown
+
+def resume_argv(app, argv, session):
+    flags = saved_flags(app, argv)[0]
+    return ["codex"] + flags + ["resume", session] if app == "codex" else \
+        ["claude"] + flags + ["--resume", session]
+
+def resume_command(agent):
+    """The line to type for a saved agent, or "" if its session is not known."""
+    app, session = agent.get("app"), as_text(agent.get("session"))
+    if app not in AGENTS or not UUID.fullmatch(session):
+        return ""
+    return " ".join(map(shlex.quote, resume_argv(app, agent.get("argv"), session)))
+
+def session_in(app, argv):
+    """The session a command line names, for when the process itself won't say."""
+    words = [as_text(w) for w in as_list(argv)]
+    for i, word in enumerate(words):
+        if app == "codex" and word == "resume" or app == "claude-code" and word in ("-r", "--resume", "--session-id"):
+            return next((w for w in words[i + 1:] if UUID.fullmatch(w)), None)
+        if app == "claude-code" and re.match(r"--(resume|session-id)=", word):
+            return word.split("=", 1)[1] if UUID.fullmatch(word.split("=", 1)[1]) else None
+    return None
+
+
+# --- What is open now -----------------------------------------------------
+
+def running_app(t):
+    """The agent in a terminal: what it reports, else the program in front."""
+    app = as_text(as_dict(t.get("status")).get("app"))
+    name = as_text(as_dict(t.get("foreground")).get("name"))
+    return app or next((a for a, program in AGENTS.items() if program == name), "")
+
+def pane_facts(t, old):
+    """What to remember about a terminal, carrying over what was already found."""
+    front, app = as_dict(t.get("foreground")), running_app(t)
+    title = as_text(t.get("title")).strip()
+    facts = {"cwd": as_text(front.get("cwd")) or as_text(old.get("cwd")) or as_text(t.get("cwd")),
+             "title": re.sub(r"^[^\w~/(\[]+", "", title)}  # agents spin a glyph in front
+    if old.get("past"):
+        facts["past"] = old["past"]
+    if app:
+        facts["app"], facts["turn"] = app, number(t.get("turn"))
+        # A suspended agent keeps its status while another program is in front.
+        ours = app not in AGENTS or front.get("name") in (AGENTS[app], "node")
+        same = old.get("app") == app and (not ours or old.get("pid") == front.get("pid"))
+        source = front if ours else old if same else {}
+        facts["pid"], facts["argv"] = source.get("pid"), as_list(source.get("argv"))
+        for key in ("session", "sure", "tried", "asked"):
+            if same and key in old:
+                facts[key] = old[key]
+        if not ours and same:
+            facts["cwd"] = old.get("cwd") or facts["cwd"]
+    if old.get("app") in AGENTS and old.get("session") and not (app and same):
+        facts["past"] = {k: old.get(k) for k in ("app", "argv", "session", "cwd")}
+    return facts
+
+def find_sessions(core, machine, facts, live, now):
+    """Fill in sessions for agents that are new, took a turn since last asked, or are a guess."""
+    asks = []
+    for address, f in facts.items():
+        t = live.get(address)
+        if t is None or f.get("app") not in AGENTS:
+            continue
+        if f.get("asked") == f["turn"] and (f.get("sure") or now - number(f.get("tried")) < RETRY_SESSION):
+            continue
+        asks.append({"address": address, "program": AGENTS[f["app"]], "root": t.get("pid"), "title": f["title"],
+                     "pid": f.get("pid") if t.get("foreground") else None})
+    if not asks:
+        return
+    try:
+        answers = as_dict(probe(core, machine, asks).get("panes"))
+    except CoreError:
+        answers = {}
+    for ask in asks:
+        f, answer = facts[ask["address"]], as_dict(answers.get(ask["address"]))
+        f["asked"], f["tried"] = f["turn"], now
+        for key in ("pid", "argv"):
+            if answer.get(key):
+                f[key] = answer[key]
+        if answer.get("cwd") and not ask["pid"]:
+            f["cwd"] = answer["cwd"]
+        if UUID.fullmatch(as_text(answer.get("session"))):
+            f["session"], f["sure"] = answer["session"], bool(answer.get("sure"))
+        else:  # keep an earlier answer from the same process, but as a guess
+            f["session"], f["sure"] = f.get("session") or session_in(f["app"], f.get("argv")), False
+
+def shown_name(space, live, old):
+    """The name Herdr shows: its own, else where its first terminal is now.
+
+    Herdr labels every terminal with `where` = "<space> / <tab>".
+    """
+    if as_text(space.get("name")):
+        return space["name"]
+    for address in terminals(space["tabs"]):
+        where = as_text(as_dict(as_dict(live.get(address)).get("labels")).get("where"))
+        if " / " in where:
+            return where.rsplit(" / ", 1)[0]
+    return as_text(old.get("shown")) or os.path.basename(as_text(space.get("folder"))) or "~"
+
+def look(core, state, now, notices):
+    """Read every machine once. Returns {key: machine state} for those that answered."""
+    listing = core.call("terminal.list")
+    machines = [("local", None)]
+    for m in as_list(listing.get("machines")):
+        if not isinstance(m, dict) or m.get("temporary") or not as_text(m.get("name")):
+            continue
+        if m.get("state") == "connected":
+            machines.append((as_text(m.get("id")) or m["name"], m["name"]))
+        else:
+            notices.append(f"{m['name']} is not connected; showing what was last seen there.")
+    everything = {t["address"]: t for t in as_list(listing.get("terminals"))
+                  if isinstance(t, dict) and as_text(t.get("address"))}
+    seen = {}
+    for key, machine in machines:
+        try:
+            doc = check_layout(read_layout(core, machine)[0])
+        except CoreError as e:
+            notices.append(f"Could not read spaces on {machine or 'this Mac'}: {e}")
+            continue
+        except ValueError as e:
+            notices.append(f"Unfamiliar layout on {machine or 'this Mac'} ({e}); Herdr may have changed its format.")
+            continue
+        prefix = qualified(machine, "")
+        live = {a[len(prefix):]: t for a, t in everything.items()
+                if a.startswith(prefix) and "/" not in a[len(prefix):] and t.get("state") == "live"}
+        old = as_dict(as_dict(state["machines"].get(key)).get("panes"))
+        facts = {}
+        for address in terminals([tab for s in doc["spaces"] for tab in s["tabs"]]):
+            before = as_dict(old.get(address))
+            facts[address] = pane_facts(live[address], before) if address in live else before
+        find_sessions(core, machine, facts, live, now)
+        previous = {s["id"]: s for s in as_list(as_dict(state["machines"].get(key)).get("spaces"))}
+        spaces = [dict(s, shown=shown_name(s, live, as_dict(previous.get(s["id"])))) for s in doc["spaces"]]
+        seen[key] = {"name": machine, "spaces": spaces, "panes": facts}
+    return seen
+
+def closes(key, before, after, now, last):
+    """What closed on a machine between two successful reads.
+
+    A pane that still has a place in the layout was moved, not closed.
+    """
+    spaces = {s["id"]: s for s in after["spaces"]}
+    tabs = {tab["id"] for s in after["spaces"] for tab in s["tabs"]}
+    here = set(terminals([tab for s in after["spaces"] for tab in s["tabs"]]))
+    found = []
+    for at, space in enumerate(before["spaces"]):
+        gone = []
+        for index, tab in enumerate(space["tabs"]):
+            rest = without(tab, here) if tab["id"] not in tabs else None
+            if rest:
+                gone.append(dict(rest, index=index))
+        parent = {k: space.get(k) for k in ("id", "name", "shown", "folder")}
+        groups = [("tab", [tab]) for tab in gone] if space["id"] in spaces else \
+            [("space", gone)] if gone else []
+        for kind, group in groups:
+            found.append({"v": VERSION, "kind": kind, "ts": now, "last": last, "machine_id": key,
+                          "machine": before["name"], "space": parent, "index": at, "tabs": group,
+                          "panes": {a: before["panes"].get(a, {}) for a in terminals(group)}})
+    return found
+
+
+# --- Files ----------------------------------------------------------------
+
+def atomic_write(path, data):
+    """Replace a private file only after its complete contents reach disk."""
+    temporary = None
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".space-", delete=False) as f:
+            temporary = f.name  # NamedTemporaryFile creates owner-only files
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary:
+            os.unlink(temporary)
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return as_dict(json.load(f))
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+@contextmanager
+def locked(wait=30):
+    """One check, delete or cleanup at a time, across the recorder and commands."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(STATE, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("another check is still running")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+def usable_record(r):
+    try:
+        check_layout({"spaces": [dict(r["space"], tabs=r["tabs"])]})
+        return (r["v"] == VERSION and r["kind"] in ("space", "tab") and r["tabs"]
+                and re.fullmatch(r"c[0-9a-z]+", r["id"]) and number(r["ts"]) > 0
+                and isinstance(r["panes"], dict) and as_text(r["machine_id"])
+                and all(isinstance(p, dict) for p in r["panes"].values()))
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return False
+
+def load_closed():
+    """Every readable close, oldest first, and the lines that could not be used."""
+    records, other = [], []
+    try:
+        with open(CLOSED, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except (ValueError, RecursionError):
+                    r = None
+                if usable_record(r):
+                    records.append(r)
+                elif line.strip():
+                    other.append(line.rstrip("\n"))
+    except FileNotFoundError:
+        pass
+    return records, other
+
+def save_closed(records, other):
+    # Lines this version can't read may be from a newer one: keep them.
+    lines = other[-KEEP_CLOSED:] + [json.dumps(r, separators=(",", ":")) for r in records[-KEEP_CLOSED:]]
+    atomic_write(CLOSED, "".join(line + "\n" for line in lines).encode())
+
+def identity(r):
+    return r["kind"], r["machine_id"], r["space"]["id"] if r["kind"] == "space" else r["tabs"][0]["id"]
+
+def add_closed(new):
+    records, other = load_closed()
+    taken = {r["id"] for r in records}
+    # Core never reuses a terminal address, so the same thing with the same
+    # terminals is one close seen twice: a check that died before saving state.
+    known = {(identity(r), tuple(sorted(r["panes"]))) for r in records if r["panes"]}
+    for r in new:
+        if (identity(r), tuple(sorted(r["panes"]))) in known:
+            continue
+        r["id"] = next(i for i in iter(lambda: "c" + secrets.token_hex(2), None) if i not in taken)
+        taken.add(r["id"])
+        records.append(r)
+    save_closed(records, other)
+
+def load_state():
+    state = read_json(OPEN)
+    good = {}
+    for key, m in as_dict(state.get("machines")).items():
+        try:
+            check_layout({"spaces": m["spaces"]})
+            if isinstance(m["panes"], dict):
+                good[key] = m
+        except (KeyError, TypeError, ValueError, RecursionError):
+            continue
+    return {"v": VERSION, "machines": good}
+
+def without_titles(state):
+    return {k: dict(m, panes={a: {x: y for x, y in p.items() if x != "title"}
+                              for a, p in m["panes"].items()})
+            for k, m in state["machines"].items()}
+
+def sync_once(wait=30, recorder=False):
+    """Check every machine, record what closed since the last check, save what is open."""
+    notices, now = [], time.time()
+    with locked(wait), Core() as core:
+        state, beat = load_state(), read_json(HEARTBEAT)
+        checked = as_dict(beat.get("checked"))
+        seen = look(core, state, now, notices)
+        new = []
+        for key, after in seen.items():
+            if key in state["machines"]:
+                new += closes(key, state["machines"][key], after, now, number(checked.get(key)))
+        if new:
+            add_closed(new)  # before the state, so a crash between them loses nothing
+        updated = {"v": VERSION, "machines": dict(state["machines"], **seen)}
+        try:
+            age = now - os.path.getmtime(OPEN)
+        except OSError:
+            age = None
+        # Titles change constantly. Alone they are worth a write once a minute.
+        if age is None or without_titles(updated) != without_titles(state) or \
+                (age > 60 and updated != state):
+            atomic_write(OPEN, json.dumps(updated, separators=(",", ":")).encode())
+        beat["checked"] = dict(checked, **{key: now for key in seen})
+        beat["notices"] = notices
+        if recorder:
+            beat["recorder"] = now
+        write_heartbeat(beat)
+    return updated, notices
+
+def write_heartbeat(beat):
+    """Small and frequent, so no fsync: losing one only makes a close time approximate."""
+    path = f"{HEARTBEAT}.{os.getpid()}"
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(beat, f)
+    os.replace(path, HEARTBEAT)
+
+
+# --- Listing --------------------------------------------------------------
+
+def open_ids(state):
+    return {(kind, key, x["id"]) for key, m in state["machines"].items() for s in m["spaces"]
+            for kind, xs in (("space", [s]), ("tab", s["tabs"])) for x in xs}
+
+def entries(show_all=False, notices=None):
+    """Closed things, newest first. By default one per space or tab, without those open again."""
+    notices = [] if notices is None else notices
+    try:
+        state, found = sync_once(wait=4)
+        notices += found
+    except (CoreError, TimeoutError) as e:
+        state = load_state()
+        notices.append(f"{str(e)[:1].upper()}{str(e)[1:].rstrip('.')}. Showing saved history.")
+    is_open, items, seen = open_ids(state), [], {}
+    names = {key: m["name"] for key, m in state["machines"].items()}
+    for r in reversed(load_closed()[0]):
+        r = dict(r, open=identity(r) in is_open, machine=names.get(r["machine_id"], r.get("machine")))
+        newest = seen.setdefault(identity(r), r)
+        if show_all or newest is r and not r["open"]:
+            items.append(r)
+        elif len(agents_in(r)) > len(agents_in(newest)) and not newest.get("fuller"):
+            newest["fuller"] = r["id"]  # say so, or a poorer close would hide it
+    if not recorder_running():
+        notices.append("The recorder is off, so closes can be missed: run 'record install'.")
+    return items
+
+def recorder_running():
+    return time.time() - number(read_json(HEARTBEAT).get("recorder")) < OVERDUE
+
+def tab_name(tab):
+    return as_text(tab.get("name")) or f"tab {number(tab.get('index')) + 1}"
+
+def title_of(r):
+    space = as_text(r["space"].get("shown")) or as_text(r["space"].get("name")) or "(untitled)"
+    return space if r["kind"] == "space" else f"{space} › {tab_name(r['tabs'][0])}"
+
+def folder_of(r):
+    for address in terminals(r["tabs"]):
+        if as_text(as_dict(r["panes"].get(address)).get("cwd")):
+            return r["panes"][address]["cwd"]
+    return as_text(r["space"].get("folder")) or "~"
+
+def machine_name(r):
+    return as_text(r.get("machine")) or "this Mac"
+
+def short(path):
+    return re.sub(r"^(/Users/[^/]+|/home/[^/]+)(?=/|$)", "~", path)
+
+def when_of(r):
+    try:
+        text = datetime.fromtimestamp(r["ts"]).strftime("%b %d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return "?"
+    return ("~" if r["ts"] - number(r.get("last")) > APPROXIMATE else "") + text
+
+def agents_in(r):
+    return [p for p in r["panes"].values() if resume_command(p)]
+
+def badges(r):
+    """What a reopen would restore: counts only, never session identifiers."""
+    agents = agents_in(r)
+    shells = len(terminals(r["tabs"])) - len(agents)
+    views = sum(len(panes(tab)) for tab in r["tabs"]) - len(terminals(r["tabs"]))
+    count = len(r["tabs"])
+    unsure = "?" if any(not p.get("sure") for p in agents) else ""
+    parts = [f"{count} tab{'s' * (count > 1)}" if r["kind"] == "space" else "tab"]
+    parts += [f"{n}{s}" for n, s in ((shells, "T"), (len(agents), "AI" + unsure), (views, " view")) if n]
+    if r.get("fuller"):
+        parts.append(f"more agents in {r['fuller']}")
+    return "  ".join(parts + (["open"] if r.get("open") else []))
+
+def print_list(items, show_all, prog, notices):
+    if not items:
+        print("No closed spaces or tabs to reopen.")
+    for i, r in enumerate(items, 1):
+        label = r["id"] if show_all else i
+        print(f"{label:>5}  {when_of(r):<13} {pad(sanitize(title_of(r)), 32)} {machine_name(r):<10} "
+              f"{sanitize(short(folder_of(r)))}  ({badges(r)})")
+    if items:
+        print(f"\nReopen one with: {prog} reopen <{'id' if show_all else 'n'}>")
+    for note in notices:
+        print(sanitize(note), file=sys.stderr)
+
+def pick(text, notices):
+    """A record by its list number or its ID."""
+    if re.fullmatch(r"[0-9]{1,6}", text):
+        items = entries(notices=notices)
+        return items[int(text) - 1] if 1 <= int(text) <= len(items) else None
+    return next((r for r in entries(True, notices) if r["id"] == text), None)
+
+def show(r):
+    print(f"{sanitize(title_of(r))}  ({r['id']})")
+    print(f"closed {when_of(r)} on {machine_name(r)}: {badges(r)}")
+    for tab in r["tabs"]:
+        print(f"\n{sanitize(tab_name(tab))}")
+        for pane in panes(tab):
+            address = terminal_of(pane)
+            if not address:
+                print(f"  {sanitize(as_text(pane['content'].get('mod')) or 'view')}")
+                continue
+            facts = as_dict(r["panes"].get(address))
+            title = sanitize(as_text(facts.get("title")))
+            print(f"  {sanitize(short(as_text(facts.get('cwd')) or '~'))}" + (f"  {title}" if title else ""))
+            command = resume_command(facts)
+            if command:
+                print("    " + sanitize(command) + ("" if facts.get("sure") else "   (session is a best guess)"))
+                unknown = saved_flags(facts["app"], facts.get("argv"))[1]
+                if unknown:
+                    print("    left out, not recognized: " + sanitize(" ".join(unknown)))
+            elif facts.get("app"):
+                print(f"    {sanitize(facts['app'])} was running; its session is not known")
+            past = resume_command(as_dict(facts.get("past")))
+            if past and past != command:
+                print("    exited before the close: " + sanitize(past))
+
+
+# --- Reopening ------------------------------------------------------------
+
+def find_machine(core, r):
+    """The current name of the machine a record came from (None: this Mac)."""
+    if r["machine_id"] == "local":
+        return None
+    machines = [m for m in as_list(core.call("machine.list").get("machines")) if isinstance(m, dict)]
+    m = next((m for m in machines if m.get("id") == r["machine_id"]), None) or \
+        next((m for m in machines if m.get("name") == r.get("machine")), None)
+    if m is None:
+        raise CoreError("machine_unknown", f"{machine_name(r)} is no longer one of Herdr's machines.")
+    if m.get("state") != "connected":
+        raise CoreError("unavailable", f"{m['name']} is not connected. Try again when it is.")
+    return m["name"]
+
+def already_open(doc, r):
+    """Where the record's space or tab is open now, as (space ID, tab ID or None)."""
+    kind, _, wanted = identity(r)
+    for space in doc["spaces"]:
+        if kind == "space" and space["id"] == wanted:
+            return space["id"], None
+        if kind == "tab" and any(tab["id"] == wanted for tab in space["tabs"]):
+            return space["id"], wanted
+    return None
+
+def new_id(like):
+    return (re.match(r"[a-z]*", like).group()[:2] or "n") + secrets.token_hex(16)
+
+def place(doc, r, addresses):
+    """A copy of the document with the record in it. Returns it and the (space, tab) shown."""
+    doc = copy.deepcopy(doc)
+    used = {s["id"] for s in doc["spaces"]} | {
+        n["id"] for s in doc["spaces"] for tab in s["tabs"] for n in nodes(tab["root"])}
+    tabs = []
+    for saved in r["tabs"]:
+        tab = copy.deepcopy(saved)
+        index = number(tab.pop("index", 0))
+        for node in nodes(tab["root"]):
+            if node["id"] in used:
+                node["id"] = new_id(node["id"])
+            used.add(node["id"])
+            if terminal_of(node):
+                node["content"]["terminal"] = addresses[terminal_of(node)]
+        tab["id"] = tab["root"]["id"]
+        tabs.append((index, tab))
+    home = next((s for s in doc["spaces"] if s["id"] == r["space"]["id"]), None)
+    if r["kind"] == "tab" and home:
+        index, tab = tabs[0]
+        home["tabs"].insert(min(index, len(home["tabs"])), tab)
+        return doc, home["id"], tab["id"]
+    # A lone tab whose space has gone gets a new space, not that space's ID:
+    # the space may have its own entry, which must stay reopenable.
+    space = {"id": r["space"]["id"] if r["kind"] == "space" and r["space"]["id"] not in used else new_id("sp"),
+             "name": as_text(r["space"].get("name")), "folder": as_text(r["space"].get("folder")),
+             "tabs": [tab for _, tab in tabs]}
+    at = int(number(r.get("index"))) if r["kind"] == "space" else len(doc["spaces"])
+    doc["spaces"].insert(min(at, len(doc["spaces"])), space)
+    return doc, space["id"], tabs[0][1]["id"]
+
+def start_shells(core, machine, r):
+    """One shell per saved terminal pane. Returns {old address: (new, folder, wanted folder)}."""
+    started = {}
+    try:
+        for old in terminals(r["tabs"]):
+            wanted = as_text(as_dict(r["panes"].get(old)).get("cwd"))
+            # The core's own default is wherever it was started, so name home here.
+            for folder in [wanted, as_text(r["space"].get("folder")), None if machine else HOME]:
+                if folder == "":
+                    continue
+                try:
+                    t = core.call("terminal.run", on=machine, cwd=folder, keep=True, no_parent=True)
+                    break
+                except CoreError as e:
+                    if e.kind != "spawn_failed" or folder in (None, HOME):
+                        raise
+            started[old] = (as_text(t.get("address")).split("/")[-1], folder or "~", wanted)
+    except CoreError:
+        stop_shells(core, machine, started)
+        raise
+    return started
+
+def stop_shells(core, machine, started):
+    for address, _, _ in started.values():
+        for method in ("terminal.kill", "terminal.rm"):
+            try:
+                core.call(method, terminal=qualified(machine, address))
+            except CoreError:
+                pass
+
+def back_up(doc, version, machine):
+    name = re.sub(r"[^\w.-]", "_", machine or "local")
+    path = os.path.join(BACKUPS, f"{time.time_ns()}-{name}-v{version}.json")
+    atomic_write(path, json.dumps(doc).encode())
+    for name in sorted(os.listdir(BACKUPS))[:-KEEP_BACKUPS]:
+        os.unlink(os.path.join(BACKUPS, name))
+
+def write_layout(machine, r, addresses):
+    """Put the record in the layout. Each try starts from the layout as it is now."""
+    for attempt in range(3):
+        with Core() as core:
+            doc, version = read_layout(core, machine)
+            check_layout(doc)
+            if already_open(doc, r):
+                raise CoreError("open", "It was reopened somewhere else meanwhile.")
+            changed, space, tab = place(doc, r, addresses)
+            check_layout(changed)
+            back_up(doc, version, machine)
+            try:
+                core.call("doc.set", name=LAYOUT, on=machine, value=changed, version=version)
+                return space, tab
+            except CoreError as e:
+                if e.kind == "conflict":
+                    continue
+                failure = e
+        # The reply was lost or refused, which doesn't say whether it was saved.
+        with Core() as core:
+            doc = read_layout(core, machine)[0]
+            if set(addresses.values()) & set(terminals([t for s in doc["spaces"] for t in s["tabs"]])):
+                return space, tab
+        raise failure
+    raise CoreError("conflict", "The layout kept changing. Try again.")
+
+def app_command(*args):
+    """Run a command in the open Herdr window. Never opens one."""
+    program = shutil.which("herdr-app") or os.path.join(HOME, ".local/bin/herdr-app")
+    try:
+        return subprocess.run([program, "do", *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def focus(machine, space, tab):
+    for _ in range(10):  # the window hears of a new layout a moment after it is written
+        if not os.path.exists(os.path.join(APP_HOME, "herdr-app.sock")):
+            return False
+        if app_command("space.select", "--id", qualified(machine, space)):
+            return not tab or app_command("tab.select", "--id", qualified(machine, tab))
+        time.sleep(0.3)
+    return False
+
+def who_has(session):
+    """The open pane showing a session, or ""."""
+    try:
+        state = sync_once(wait=4)[0]
+    except (CoreError, TimeoutError):
+        state = load_state()
+    return next((qualified(m["name"], address) for m in state["machines"].values()
+                 for address, facts in m["panes"].items() if facts.get("session") == session), "")
+
+def busy_sessions(machine, sessions):
+    """{session: "program" or "daemon"} for those in use, waiting briefly for
+    agents that are still shutting down."""
+    for attempt in range(6):
+        with Core() as core:
+            busy = probe(core, machine, sessions=sessions).get("busy")
+        if not isinstance(busy, dict):
+            raise CoreError("probe_failed", "Could not tell which sessions are in use.")
+        if "program" not in busy.values():
+            break
+        time.sleep(0.5)
+    return busy
+
+def resume_agent(machine, address, app, command):
+    """Type a resume command and wait for the agent. Returns what happened, for people."""
+    target = qualified(machine, address)
+    try:
+        with Core(timeout=90) as core:
+            core.call("terminal.send", terminal=target, text=command)
+            deadline, since = time.monotonic() + 20, None
+            while time.monotonic() < deadline:
+                if running_app(core.call("terminal.get", terminal=target)) != app:
+                    if since:  # it started and quit, as it does when a session is missing
+                        return "could not resume; check the pane"
+                elif since is None:
+                    since = time.monotonic()
+                elif time.monotonic() - since >= SETTLE:
+                    return "resumed"
+                time.sleep(0.5)
+        return "resume typed, but the agent has not shown up yet; check the pane"
+    except CoreError as e:
+        return f"could not resume ({e}); check the pane"
+
+def resume_plan(machine, r, started):
+    """Decide which agents to resume. Returns {old address: (command or None, note)}."""
+    plan, taken = {}, set()
+    for old, (_, folder, wanted) in started.items():
+        facts = as_dict(r["panes"].get(old))
+        command = resume_command(facts)
+        if not command:
+            plan[old] = None, f"{facts['app']} session not known" if facts.get("app") else ""
+        elif folder != wanted:
+            # Sessions belong to a folder, and flags may skip approvals: never
+            # start an agent somewhere it was not already working.
+            plan[old] = None, "not resumed because its folder is gone: " + command
+        elif facts["session"] in taken:
+            plan[old] = None, "same session as another pane"
+        else:
+            taken.add(facts["session"])
+            plan[old] = command, ""
+    if taken:
+        try:
+            busy = busy_sessions(machine, sorted(taken))
+        except CoreError as e:
+            busy = None
+            reason = f"not resumed ({e}): "
+        for old, (command, _) in list(plan.items()):
+            facts = as_dict(r["panes"].get(old))
+            if command and busy is None:
+                plan[old] = None, reason + command
+            elif command and facts["session"] in busy:
+                where = who_has(facts["session"])
+                # Codex's service holds the lock for every pane that goes
+                # through it, so a resume that does too may share it.
+                through = busy[facts["session"]] == "daemon" and "--no-daemon" not in as_list(facts.get("argv"))
+                if where or not through:
+                    plan[old] = None, "session is already running in " + (where or "another terminal")
+    return plan
+
+def reopen(r, plain=False, show_it=True):
+    """Rebuild a closed space or tab. Returns 0 once its layout is back."""
+    title = sanitize(title_of(r))
+    try:
+        with Core() as core:
+            machine = find_machine(core, r)
+            doc = check_layout(read_layout(core, machine)[0])
+            found = already_open(doc, r)
+            if found:
+                print(f"{title} is already open.")
+                if show_it:
+                    focus(machine, *found)
+                return 0
+            started = start_shells(core, machine, r)
+        try:
+            space, tab = write_layout(machine, r, {old: new for old, (new, _, _) in started.items()})
+        except (CoreError, ValueError, OSError):
+            with Core() as core:
+                # Only when the layout can be read and doesn't have them: a pane
+                # that did make it in must not lose its shell.
+                doc = read_layout(core, machine)[0]
+                here = terminals([t for s in doc["spaces"] for t in s["tabs"]])
+                stop_shells(core, machine, {k: v for k, v in started.items() if v[0] not in here})
+            raise
+    except (CoreError, ValueError, OSError) as e:
+        note = f"unfamiliar layout, {e}. Herdr may have changed its format" if isinstance(e, ValueError) else str(e)
+        print(f"Could not reopen {title}: {note.rstrip('.')}.", file=sys.stderr)
+        return 1
+    count = len(started)
+    print(f"Reopened {title} on {machine or 'this Mac'}: {len(r['tabs'])} tab{'s' * (len(r['tabs']) != 1)}, "
+          f"{count} terminal{'s' * (count != 1)}.")
+    if show_it:
+        focus(machine, space, tab if r["kind"] == "tab" else None)
+    plan = {old: (None, "") for old in started} if plain else resume_plan(machine, r, started)
+    with ThreadPoolExecutor(8) as pool:
+        results = {old: pool.submit(resume_agent, machine, started[old][0], r["panes"][old]["app"], command)
+                   for old, (command, _) in plan.items() if command}
+        label_terminals(machine, started, space, tab)
+        for old, (new, folder, wanted) in started.items():
+            app = as_text(as_dict(r["panes"].get(old)).get("app")) if old in results else "shell"
+            note = results[old].result() if old in results else plan[old][1]
+            if folder != wanted and wanted:
+                note = f"{short(wanted)} is gone" + (f"; {note}" if note else "")
+            print(f"  {qualified(machine, new):<14} {sanitize(short(folder))}  {app}"
+                  + (f"  {sanitize(note)}" if note else ""))
+    return 0
+
+def label_terminals(machine, started, space, tab):
+    """Herdr labels its own terminals this way. The layout alone already shows them."""
+    try:
+        with Core() as core:
+            doc = read_layout(core, machine)[0]
+            where = {terminal_of(p): t["id"] for s in doc["spaces"] for t in s["tabs"] for p in panes(t)}
+            for old, (new, _, _) in started.items():
+                core.call("terminal.label", terminal=qualified(machine, new),
+                          labels={"herdr.space": space, "herdr.tab": where.get(new, tab)})
+    except CoreError:
+        pass
+
+
+# --- Deleting -------------------------------------------------------------
+
+def forget(r):
+    """Remove every recorded close of one space or tab."""
+    with locked():
+        records, other = load_closed()
+        kept = [x for x in records if identity(x) != identity(r)]
+        save_closed(kept, other)
+    return len(records) - len(kept)
+
+def delete(r):
+    print(f"{sanitize(title_of(r))}, closed {when_of(r)} on {machine_name(r)}: {badges(r)}")
+    try:
+        answer = input("Forget this and its earlier closes? Agent sessions are not deleted. [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+        print()
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Nothing deleted.")
+        return 1
+    count = forget(r)
+    print(f"Forgot {count} recorded close{'s' * (count != 1)}.")
+    return 0
+
+
+# --- Background recorder --------------------------------------------------
+
+def record_run():
+    """The LaunchAgent's process: check, wait, repeat. Never starts the core."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    if os.path.exists(LOG) and os.path.getsize(LOG) > 1_000_000:
+        os.truncate(LOG, 0)
+    while True:
+        try:
+            sync_once(recorder=True)
+        except (CoreError, TimeoutError) as e:
+            write_heartbeat(dict(read_json(HEARTBEAT), recorder=time.time(), notices=[str(e)]))
+        # A sleep stands still while the Mac does, so go by the clock and catch
+        # up soon after it wakes.
+        due = time.time() + INTERVAL
+        while 0 < due - time.time() <= INTERVAL:
+            time.sleep(min(30, max(0, due - time.time())))
+
+def launchctl(*args):
+    try:
+        return subprocess.run(["launchctl", *args], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def service():
+    return f"gui/{os.getuid()}/{LABEL}"
+
+def recorder_plist():
+    return {"Label": LABEL, "ProgramArguments": ["/usr/bin/python3", SCRIPT, "record", "run"],
+            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ProcessType": "Background",
+            "StandardOutPath": "/dev/null", "StandardErrorPath": LOG}
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+def configure_recorder(install):
+    if sys.platform != "darwin":
+        print("The background recorder needs macOS launchd.", file=sys.stderr)
+        return 1
+    try:
+        plist, script = read_bytes(PLIST), read_bytes(SCRIPT)
+        if plist is not None and as_dict(plistlib.loads(plist)).get("Label") != LABEL:
+            raise ValueError("unrecognized plist")
+        loaded = launchctl("print", service())
+        if loaded and not launchctl("bootout", service()):
+            raise OSError("could not stop the recorder")
+        if not install:
+            remove(PLIST)
+            remove(SCRIPT)
+            write_heartbeat_off()
+            print("Recorder removed. Saved history is kept in " + short(STATE))
+            return 0
+        try:
+            # launchd cannot reliably read scripts in privacy-protected folders
+            # such as Documents, so install a copy independent of the checkout.
+            os.makedirs(STATE, mode=0o700, exist_ok=True)
+            atomic_write(SCRIPT, read_bytes(os.path.realpath(__file__)))
+            atomic_write(PLIST, plistlib.dumps(recorder_plist()))
+            for _ in range(10):  # launchd can still be finishing the bootout
+                if launchctl("bootstrap", f"gui/{os.getuid()}", PLIST):
+                    break
+                time.sleep(0.5)
+            else:
+                raise OSError("could not start the recorder")
+        except OSError:
+            for path, data in ((SCRIPT, script), (PLIST, plist)):
+                remove(path) if data is None else atomic_write(path, data)
+            if loaded:
+                launchctl("bootstrap", f"gui/{os.getuid()}", PLIST)
+            raise
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as e:
+        print(f"Could not change the recorder: {e}. Check ~/Library/LaunchAgents and launchctl.", file=sys.stderr)
+        return 1
+    every = f"{INTERVAL} seconds" if INTERVAL % 60 else f"{INTERVAL // 60} min"
+    print(f"Recorder on: checks every {every} and starts at login.")
+    return 0
+
+def write_heartbeat_off():
+    if os.path.isdir(STATE):
+        write_heartbeat({k: v for k, v in read_json(HEARTBEAT).items() if k != "recorder"})
+
+def ago(ts):
+    seconds = max(0, time.time() - number(ts))
+    return next(f"{int(seconds // size)} {name}{'s' * (seconds // size != 1)} ago"
+                for size, name in ((86400, "day"), (3600, "hour"), (60, "minute"), (1, "second"))
+                if seconds >= size or size == 1)
+
+def record_status():
+    beat, state = read_json(HEARTBEAT), load_state()
+    records, other = load_closed()
+    healthy = recorder_running()
+    installed = sys.platform == "darwin" and launchctl("print", service())
+    print("Recorder: " + ("on" if healthy else "installed, but not checking; see " + short(LOG) if installed
+                          else "off; run 'record install'"))
+    if installed and read_bytes(SCRIPT) != read_bytes(os.path.realpath(__file__)):
+        print("The recorder is a different version of this tool; run 'record install' to update it.")
+    for key, m in state["machines"].items():
+        agents = [p for p in m["panes"].values() if p.get("app") in AGENTS]
+        known = sum(bool(resume_command(p)) for p in agents)
+        print(f"  {m['name'] or 'this Mac':<14} checked {ago(as_dict(beat.get('checked')).get(key))}: "
+              f"{len(m['spaces'])} spaces, {len(m['panes'])} terminals, "
+              f"{known} of {len(agents)} agent sessions known")
+    print(f"Saved closes: {len(records)} of at most {KEEP_CLOSED}, in {short(STATE)}")
+    if other:
+        print(f"{len(other)} saved line{'s' * (len(other) != 1)} could not be read.")
+    for note in as_list(beat.get("notices")):
+        print(sanitize(as_text(note)))
+    return 0 if healthy else 1
+
+def record(action):
+    if action == "run":
+        return record_run()
+    if action == "status":
+        return record_status()
+    if action in ("install", "uninstall"):
+        return configure_recorder(action == "install")
+    before = {r["id"] for r in load_closed()[0]}
+    try:
+        state, notices = sync_once()
+    except (CoreError, TimeoutError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    new = sum(r["id"] not in before for r in load_closed()[0])
+    print(f"Checked {sum(len(m['spaces']) for m in state['machines'].values())} open spaces; "
+          f"{new} new close{'s' * (new != 1)}.")
+    for note in notices:
+        print(sanitize(note), file=sys.stderr)
+    return 0
+
+
+# --- Text and picker (adapted from cmux-ws-manager) ------------------------
+
+MARK_W, NUM_W, WHEN_W = 2, 5, 15  # column widths shared by both row lines
+
+def tui_available():
+    """True when a curses UI can safely own this terminal."""
+    if curses is None or os.environ.get("TERM", "") in ("", "dumb"):
+        return False
+    try:  # stdout carries the drawing, stdin the keys; a pipe on either loses
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (ValueError, AttributeError):
+        return False
+
+def sanitize(s, ascii_only=False):
+    """Strip anything that would move the cursor or reorder a line.
+
+    Names, titles and paths come from other programs, so tabs, newlines,
+    escapes, and bidi overrides all collapse to spaces. On an ASCII terminal
+    the rest is transliterated here, because ncurses would otherwise silently
+    blank the glyphs it cannot encode and leave the row unreadable.
+    """
+    s = "".join(c if c.isprintable() else " " for c in (s or ""))
+    return s.encode("ascii", "replace").decode() if ascii_only else s
+
+def cwidth(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+def dwidth(s):
+    return sum(cwidth(c) for c in s)
+
+def fit(s, n, ell="…"):
+    """Truncate to n display columns, marking the cut."""
+    if n <= 0:
+        return ""
+    if dwidth(s) <= n:
+        return s
+    out, w, lim = [], 0, n - dwidth(ell)
+    for c in s:
+        if w + cwidth(c) > lim:
+            break
+        out.append(c)
+        w += cwidth(c)
+    return "".join(out) + ell
+
+def pad(s, n):
+    return s + " " * max(0, n - dwidth(s))
+
+def put(win, y, x, s, n, attr=0):
+    """addnstr that never raises: the bottom-right cell always errors."""
+    if n <= 0 or y < 0 or x < 0 or not s:
+        return
+    try:
+        win.addnstr(y, x, s, n, attr)
+    except UnicodeEncodeError:  # one stray glyph must not blank the whole row
+        try:
+            win.addnstr(y, x, s.encode("ascii", "replace").decode(), n, attr)
+        except (curses.error, UnicodeEncodeError):
+            pass
+    except curses.error:
+        pass
+
+def tui_colors():
+    """Named attributes, degrading to bold/dim/reverse without color.
+
+    The selection is reverse video in every mode: it inherits the user's
+    theme, reads on light and dark backgrounds, and needs no NO_COLOR case.
+    """
+    a = dict.fromkeys(("path",), 0)
+    a["sel"] = curses.A_REVERSE | curses.A_BOLD
+    plain = dict(hdr=curses.A_BOLD, num=curses.A_BOLD, title=curses.A_BOLD, time=curses.A_DIM,
+                 meta=curses.A_DIM, badge=curses.A_DIM, bar=curses.A_REVERSE, warn=curses.A_BOLD)
+    a.update(plain)
+    if os.environ.get("NO_COLOR", "") or not curses.has_colors():
+        return a
+    try:
+        curses.start_color()
+    except curses.error:
+        return a
+    try:
+        curses.use_default_colors()  # keep the terminal's own background
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+    for n, (name, fg, back, extra) in enumerate((
+            ("hdr", curses.COLOR_CYAN, bg, curses.A_BOLD), ("num", curses.COLOR_YELLOW, bg, 0),
+            ("time", curses.COLOR_BLUE, bg, 0), ("meta", curses.COLOR_GREEN, bg, 0),
+            ("badge", curses.COLOR_MAGENTA, bg, 0), ("warn", curses.COLOR_RED, bg, curses.A_BOLD),
+            ("bar", curses.COLOR_BLACK, curses.COLOR_CYAN, 0)), 1):
+        try:
+            curses.init_pair(n, fg, back)
+            a[name] = curses.color_pair(n) | extra
+        except (curses.error, ValueError):
+            pass  # keep the plain attribute
+    return a
+
+def visible(st):
+    """The current item list after the incremental filter."""
+    q = st["q"].casefold()
+    return [r for r in st["items"] or []
+            if not q or any(q in text.casefold() for text in (title_of(r), folder_of(r), machine_name(r)))]
+
+def clamp_view(sel, off, rows, n, margin=1):
+    """Clamp the selection into the list and slide the viewport onto it.
+
+    Every frame runs this, so handlers only ever nudge sel; resize, filtering,
+    and a shrinking list can never strand the cursor off screen.
+    """
+    if n <= 0:
+        return 0, 0
+    sel = max(0, min(sel, n - 1))
+    m = margin if rows > 2 * margin + 1 else 0
+    if sel < off + m:
+        off = sel - m
+    elif sel >= off + rows - m:
+        off = sel - rows + 1 + m
+    return sel, max(0, min(off, max(0, n - rows)))
+
+def draw_row(stdscr, st, y, num, r, selected, w):
+    """Two lines: identity on the first, machine and restore counts below."""
+    a, ell, asc = st["attr"], st["ell"], st["ascii"]
+    tw = min(34, max(8, (w - MARK_W - NUM_W - WHEN_W - 2) // 2))  # title and
+    path_x = MARK_W + NUM_W + WHEN_W + tw + 2             # path split what is left
+    rest = max(0, w - path_x)
+    mark = (st["mark"] + " ") if selected else "  "
+    label = f"{r['id'] if st['show_all'] else num:>3}  "[:NUM_W + 1]
+    when = pad(when_of(r), WHEN_W)
+    title = fit(sanitize(title_of(r), asc), tw, ell)
+    path = fit(sanitize(short(folder_of(r)), asc), rest, ell)
+    meta = fit(sanitize(f"{machine_name(r)}  {badges(r)}", asc), rest, ell)
+    if selected:  # one attribute for the whole bar; mixing a color pair with
+        put(stdscr, y, 0,     # A_REVERSE is unreadable on many terminals
+            pad(pad(mark + label, MARK_W + NUM_W) + when + pad(title, tw + 2) + path, w), w, a["sel"])
+        put(stdscr, y + 1, 0, pad(" " * path_x + meta, w), w, a["sel"])
+    else:
+        put(stdscr, y, 0, mark + label, MARK_W + NUM_W, a["num"])
+        put(stdscr, y, MARK_W + NUM_W, when, WHEN_W, a["time"])
+        put(stdscr, y, MARK_W + NUM_W + WHEN_W, title, tw, a["title"])
+        put(stdscr, y, path_x, path, rest, a["path"])
+        put(stdscr, y + 1, path_x, meta, rest, a["badge"])
+
+def hint_bar(st, w):
+    frags = [st["up"] + st["down"] + " move", st["enter"] + " reopen", "d delete", "/ search",
+             "r refresh", "? keys", "q quit"]
+    while frags:
+        s = "  ".join(frags)
+        if dwidth(s) <= w - 2:
+            return " " + s
+        frags.pop()
+    return ""
+
+def tui_draw(stdscr, st):
+    h, w = stdscr.getmaxyx()
+    a = st["attr"]
+    stdscr.erase()
+    if h < 6 or w < 30:
+        put(stdscr, 0, 0, "window too small", w - 1, a["warn"])
+        stdscr.refresh()
+        return
+    vis = visible(st)
+    rows = max(1, (h - 4) // 2)
+    st["rows"] = rows
+    st["sel"], st["off"] = clamp_view(st["sel"], st["off"], rows, len(vis))
+    total = len(st["items"] or [])
+    head = "  Closed spaces and tabs" + (f"  {st['dot']}  all history" if st["show_all"] else "")
+    put(stdscr, 0, 0, fit(head, w - 1, st["ell"]), w - 1, a["hdr"])
+    count = f"{len(vis)} of {total}  " if len(vis) != total else f"{total}  "
+    if dwidth(head) + dwidth(count) + 2 < w:
+        put(stdscr, 0, w - 1 - dwidth(count), count, dwidth(count), a["time"])
+    stdscr.hline(1, 0, curses.ACS_HLINE, w)
+    if not vis and st["items"] is not None:
+        msg = (f"No match for '{sanitize(st['q'], st['ascii'])}' {st['dash']} esc to clear"
+               if st["q"] else "Nothing closed since recording began.")
+        put(stdscr, 1 + rows, max(0, (w - dwidth(msg)) // 2), msg, w - 1, a["warn"])
+    for i, r in enumerate(vis[st["off"]:st["off"] + rows], st["off"]):
+        draw_row(stdscr, st, 2 + (i - st["off"]) * 2, i + 1, r, i == st["sel"], w)
+    if st["mode"] == "search":
+        put(stdscr, h - 2, 0, fit("/" + sanitize(st["q"], st["ascii"]), w - 1, st["ell"]), w - 1, a["hdr"])
+    elif st["mode"] == "delete":
+        question = f"Forget '{sanitize(title_of(st['doomed']), st['ascii'])}' and its earlier closes? y / n"
+        put(stdscr, h - 2, 1, fit(question, w - 2, st["ell"]), w - 2, a["warn"])
+    elif st["status"]:
+        put(stdscr, h - 2, 1, fit(sanitize(st["status"], st["ascii"]), w - 2, st["ell"]), w - 2, a["meta"])
+    elif st["q"]:
+        put(stdscr, h - 2, 1, fit(f"filter: {sanitize(st['q'], st['ascii'])}   (esc to clear)",
+                                  w - 2, st["ell"]), w - 2, a["meta"])
+    put(stdscr, h - 1, 0, pad(hint_bar(st, w), w), w, a["bar"])
+    if st["mode"] == "search":
+        try:
+            curses.curs_set(1)
+            stdscr.move(h - 2, min(w - 1, 1 + dwidth(st["q"])))
+        except curses.error:
+            pass
+    stdscr.refresh()
+
+def tui_load(stdscr, st):
+    """Fill the item list, showing a frame first because a check can be slow."""
+    st["items"], st["status"] = None, "Checking open spaces" + st["ell"]
+    tui_draw(stdscr, st)
+    try:
+        notices = []
+        st["items"] = entries(st["show_all"], notices)
+        st["status"] = " ".join(notices)
+    except Exception as e:  # saved history is untrusted; never die on one bad file
+        st["items"], st["status"] = [], f"Could not read history ({e.__class__.__name__})."
+    curses.flushinp()  # drop keys typed meanwhile, so an impatient enter
+                       # cannot reopen a random space
+
+def read_key(win):
+    """int for special and control keys, str for typed text, None if interrupted.
+
+    get_wch, not getch: getch hands back raw UTF-8 bytes, which would corrupt
+    the search box the moment anyone types a non-ASCII character.
+    """
+    try:
+        k = win.get_wch()
+    except curses.error:
+        return None
+    if isinstance(k, int):
+        return k
+    return ord(k) if (k == "\x7f" or ord(k) < 32) else k
+
+def search_key(st, k):
+    if k == 27:                                    # esc: cancel and drop it
+        st["q"], st["mode"] = "", "list"
+    elif k in (10, 13, curses.KEY_ENTER):          # accept, keep it as a filter
+        st["mode"] = "list"
+    elif k in (curses.KEY_BACKSPACE, 127, 8):      # all three genuinely occur
+        st["q"] = st["q"][:-1]
+    elif k == 21:                                  # ^U
+        st["q"] = ""
+    elif isinstance(k, str):
+        st["q"] += k
+    st["sel"] = 0
+    return False
+
+def help_overlay(stdscr, st):
+    lines = ["up / k        move up", "down / j      move down", "pgup pgdn     page",
+             "home g / end G  first / last", "enter         reopen with its layout and agents",
+             "d             forget it and its earlier closes", "/             filter by name, folder or machine",
+             "esc           clear the filter, quit when none", "r             check again",
+             "?             this help", "q             quit", "",
+             "T terminals   AI resumable agents", "AI?  a session is a best guess",
+             "more agents in <id>: an earlier close saved", "more; run 'reopen <id>' to use that one",
+             "~ before a time: noticed after a gap in", "checking, so it closed some time earlier"]
+    h, w = stdscr.getmaxyx()
+    bh, bw = min(len(lines) + 4, h), min(max(len(s) for s in lines) + 6, w)
+    win = curses.newwin(bh, bw, max(0, (h - bh) // 2), max(0, (w - bw) // 2))
+    win.bkgd(" ", st["attr"]["hdr"])
+    win.box()
+    put(win, 1, 3, "Keys", bw - 4, st["attr"]["hdr"])
+    for i, s in enumerate(lines[:bh - 4]):
+        put(win, i + 2, 3, s, bw - 4)
+    win.refresh()
+    read_key(win)
+    del win
+    stdscr.touchwin()  # without this the covered cells are never repainted
+
+def tui_key(stdscr, st, k):
+    """Handle one key. Returns True to leave the loop."""
+    if st["mode"] == "search":
+        return search_key(st, k)
+    if st["mode"] == "delete":
+        if k == curses.KEY_RESIZE:
+            return False
+        st["mode"], st["status"] = "list", "Nothing deleted."
+        if k in ("y", "Y"):
+            try:
+                gone = st["doomed"]
+                forget(gone)
+                st["items"] = [r for r in st["items"] if identity(r) != identity(gone)]
+                st["status"] = "Forgotten."
+            except (OSError, TimeoutError) as e:
+                st["status"] = f"Could not delete it: {e}"
+        return False
+    vis, rows = visible(st), st["rows"]
+    if k in (curses.KEY_UP, "k", 16):
+        st["sel"] -= 1
+    elif k in (curses.KEY_DOWN, "j", 14):
+        st["sel"] += 1
+    elif k in (curses.KEY_PPAGE, 2):
+        st["sel"] -= rows
+    elif k in (curses.KEY_NPAGE, 6, " "):
+        st["sel"] += rows
+    elif k in (curses.KEY_HOME, "g"):
+        st["sel"] = 0
+    elif k in (curses.KEY_END, "G"):
+        st["sel"] = len(vis) - 1
+    elif k == "/":
+        st["mode"], st["status"] = "search", ""
+    elif k == "d" and vis:
+        st["mode"], st["doomed"] = "delete", vis[st["sel"]]
+    elif k == 27:                       # esc backs out: filter first, then app
+        if not st["q"]:
+            return True
+        st["q"] = ""
+    elif k == "r":
+        tui_load(stdscr, st)
+    elif k == "?":
+        help_overlay(stdscr, st)
+    elif k in (10, 13, curses.KEY_ENTER):
+        if vis:
+            st["pick"] = vis[st["sel"]]
+            return True
+    elif k in ("q", 3):
+        return True
+    elif k == curses.KEY_RESIZE:
+        stdscr.erase()                  # geometry is re-read every frame
+    return False
+
+def tui_main(stdscr, st):
+    st["started"] = True
+    try:
+        curses.set_escdelay(25)  # 3.9+; the ESCDELAY env var covers the rest
+    except AttributeError:
+        pass
+    stdscr.keypad(True)
+    st["attr"] = tui_colors()
+    try:
+        first = True
+        while True:
+            if st["mode"] != "search":
+                try:
+                    curses.curs_set(0)
+                except curses.error:
+                    pass
+            if first:
+                tui_load(stdscr, st)
+                first = False
+            tui_draw(stdscr, st)
+            k = read_key(stdscr)
+            if k is not None and tui_key(stdscr, st, k):
+                return
+    finally:
+        try:
+            curses.curs_set(1)  # endwin does not restore this everywhere
+        except curses.error:
+            pass
+
+def run_tui(show_all):
+    """Run the picker and return its state, or None if curses never started."""
+    os.environ.setdefault("ESCDELAY", "25")  # ncurses reads this at initscr
+    try:  # LC_CTYPE only: LC_ALL would also set LC_TIME and localize the
+        locale.setlocale(locale.LC_CTYPE, "")  # dates in the plain listing
+    except locale.Error:
+        pass
+    try:  # the codeset ncurses will encode with; getpreferredencoding reports
+        "…▸›↑↓⏎".encode(locale.nl_langinfo(locale.CODESET))  # UTF-8 regardless
+        uni = True
+    except (UnicodeEncodeError, LookupError, AttributeError, ValueError):
+        uni = False
+    st = {"items": None, "sel": 0, "off": 0, "rows": 1, "q": "", "mode": "list", "status": "",
+          "show_all": show_all, "attr": {}, "pick": None, "doomed": None, "started": False,
+          "ascii": not uni, "ell": "…" if uni else "...", "dot": "·" if uni else "-",
+          "dash": "—" if uni else "-", "mark": "▸" if uni else ">", "up": "↑" if uni else "^",
+          "down": "↓" if uni else "v", "enter": "⏎" if uni else "enter"}
+    try:
+        curses.wrapper(tui_main, st)  # restores the terminal on any exception
+    except (curses.error, OSError, ValueError) as e:
+        if not st["started"]:
+            return None  # never drew anything: the caller prints the plain list
+        sys.stderr.write(f"{os.path.basename(sys.argv[0])}: display error ({e.__class__.__name__})\n")
+    except KeyboardInterrupt:
+        st["pick"] = None
+    return st
+
+
+# --- Command line ---------------------------------------------------------
+
+def parser():
+    p = argparse.ArgumentParser(
+        prog=os.path.basename(sys.argv[0]), formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="List Herdr spaces and tabs you've closed, on every machine, and reopen them.\n\n"
+                    "With no command this opens a picker. It prints a plain list instead when output is\n"
+                    "not a terminal, or with --no-interactive.",
+        epilog="<n> is a number from the default list, or an entry's ID from --all. IDs don't shift\n"
+               "when something else closes.\n\n"
+               "Herdr keeps no history of its own: only closes seen by this tool are listed, so turn\n"
+               "on the recorder with 'record install'.")
+    p.add_argument("--all", action="store_true", help="list every recorded close, with IDs")
+    p.add_argument("--no-interactive", action="store_true", help="print the list instead of the picker")
+    commands = p.add_subparsers(dest="command", metavar="command")
+    c = commands.add_parser("show", help="what a reopen would restore, with the exact resume commands")
+    c.add_argument("n")
+    c = commands.add_parser("reopen", help="bring back a space or tab with its layout and agents")
+    c.add_argument("n")
+    c.add_argument("--plain", action="store_true", help="same layout and folders, but don't resume agents")
+    c.add_argument("--no-focus", action="store_true", help="don't switch the Herdr window to it")
+    c = commands.add_parser("delete", help="forget an entry (asks first)")
+    c.add_argument("n")
+    c = commands.add_parser("record", help="background recorder: install, uninstall, status, or once")
+    c.add_argument("action", choices=("install", "uninstall", "status", "once", "run"),
+                   metavar="install|uninstall|status|once")
+    return p
+
+def main():
+    p = parser()
+    args = p.parse_args()
+    if args.command == "record":
+        return record(args.action)
+    if args.command:
+        if args.command == "delete" and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            p.error("delete asks for confirmation, so it needs a terminal")
+        notices = []
+        r = pick(args.n, notices)
+        if r is None:
+            p.error(f"no entry {args.n}; run {p.prog} --no-interactive to see the list")
+        if args.command == "show":
+            return show(r)
+        if args.command == "delete":
+            return delete(r)
+        return reopen(r, args.plain, not args.no_focus)
+    if not args.no_interactive and tui_available():
+        st = run_tui(args.all)
+        if st is not None:
+            return reopen(st["pick"]) if st["pick"] else 0
+    notices = []
+    items = entries(args.all, notices)
+    print_list(items, args.all, p.prog, notices)
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
